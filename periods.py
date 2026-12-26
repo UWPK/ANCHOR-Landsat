@@ -197,7 +197,7 @@ def _adjacent_month(center, direction):
     if year > date.max.year:
         return date.max
     month = month_index + 1
-    return date(year, month, min(center.day, monthrange(year, month)[1]))
+    return date(year, month, min(center.day, monthrange(2001, month)[1]))
 
 
 def expansion_windows(task):
@@ -250,9 +250,23 @@ def annual_dates(year, zone, label):
     center = actual(start_year + int(crosses and center_md < first), center_md)
     if not left <= season_start <= center <= season_end <= right:
         raise ValueError(f"{year} 年中心日、生长季或检索范围相互冲突")
+    # The production timeline omits Feb 29. Keep the same endpoints in leap years.
     start, end = centered_bounds(center, season_start, season_end, INITIAL_RADIUS_DAYS)
+    for y in range(start.year, end.year + 1):
+        if monthrange(y, 2)[1] == 29:
+            leap = date(y, 2, 29)
+            if start <= leap < center:
+                start = max(season_start, start - timedelta(days=1))
+            if center < leap <= end:
+                end = min(season_end, end + timedelta(days=1))
+    def elapsed(first, last):
+        return (last - first).days - sum(
+            monthrange(y, 2)[1] == 29 and first <= date(y, 2, 29) <= last
+            for y in range(first.year, last.year + 1)
+        )
+
     return {"season_start": season_start.isoformat(), "season_end": season_end.isoformat(),
-            "center_date": center.isoformat(), "center_ordinal": (center - start).days + 1,
+            "center_date": center.isoformat(), "center_ordinal": elapsed(start, center) + 1,
             "target_start": start.isoformat(), "target_end": end.isoformat(),
-            "target_days": (end - start).days + 1,
+            "target_days": elapsed(start, end) + 1,
             "search_start": left.isoformat(), "search_end": right.isoformat()}

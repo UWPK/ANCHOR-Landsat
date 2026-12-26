@@ -118,7 +118,7 @@ def produce(year, task, rows, others, coarse, grid, mask, scale, out, errors, pa
     dates = {}
     counts = np.zeros((len(task["windows"]), 5), dtype=int)
     eligible = [r for r in rows if r["train_ok"]]
-    usable = [r for r in rows if r["qc_counts"][0]]
+    usable = [r for r in rows if r["qc_counts"][0] and r["in_season"]]
     focus = min(usable, key=lambda r: abs(r["day_offset"]), default=None)
     original = np.zeros((*mask.shape, 3), dtype="uint8")
     repaired = np.zeros_like(original)
@@ -142,6 +142,13 @@ def produce(year, task, rows, others, coarse, grid, mask, scale, out, errors, pa
             train_days, train_cube = daily(eligible, grid, win, scale)
             training = np.full_like(values, np.nan)
             training[np.searchsorted(days, train_days)] = train_cube
+        all_valid = np.isfinite(values[:, :, :, 0])
+        outside = (days < offset(task["season_start"], task)) | (days > offset(task["season_end"], task))
+        if outside.any():
+            if training is values:
+                training = values.copy()
+            values[outside] = np.nan
+            gaps = {day: gap for day, gap in gaps.items() if day not in days[outside]}
         anchors = anchor_series(days, values, gaps) if gaps else values
         if focus:
             index = np.searchsorted(days, focus["day_offset"])
@@ -161,7 +168,7 @@ def produce(year, task, rows, others, coarse, grid, mask, scale, out, errors, pa
             report["anchored"] += int(fixed.sum())
         valid = np.isfinite(values[:, :, :, 0])
         for i, w in enumerate(task["windows"]):
-            cls = support(days, valid, offset(w["start"], task), offset(w["end"], task))
+            cls = support(days, all_valid, offset(w["start"], task), offset(w["end"], task))
             counts[i] += np.bincount(cls[inner][mask[region]], minlength=6)[1:]
         history = None
         if not valid.any(0).all() and others:
@@ -203,6 +210,9 @@ def produce(year, task, rows, others, coarse, grid, mask, scale, out, errors, pa
         annual,
         BANDS,
         np.nan,
+        center_date=task["center_date"],
+        season=task["season_start"] + "/" + task["season_end"],
+        support=task["search_start"] + "/" + task["search_end"],
         window=task["target_start"] + "/" + task["target_end"],
     )
     write_tif(out / f"{year}_QA.tif", grid, qa, QA, -9999)
@@ -245,7 +255,13 @@ def produce(year, task, rows, others, coarse, grid, mask, scale, out, errors, pa
 
 
 def run(args):
-    tasks, geometry, grid, mask, files = plan(args.shp, args.years, args.season)
+    previous = args.out / "plan.json"
+    if not previous.exists() and args.reuse:
+        previous = args.reuse / "plan.json"
+    tasks, geometry, grid, mask, files, calendar = plan(
+        args.shp, args.years, args.season, args.support,
+        offline=bool(args.local or args.reuse), previous=previous,
+    )
     out = args.out.resolve()
     out.mkdir(exist_ok=True, parents=True)
     cache = out / "cache"
@@ -268,6 +284,8 @@ def run(args):
         "reuse": str(args.reuse.resolve()) if args.reuse else None,
         "landsat_only": args.landsat_only,
     }
+    if calendar:
+        config["calendar"] = calendar
     state = out / "plan.json"
     if state.exists():
         prior = json.loads(state.read_text("utf8"))
@@ -292,8 +310,9 @@ def run(args):
             if args.landsat_only and row["sensor"] == "MODIS":
                 continue
             day = row["day"]
-            if task["season_start"] <= day <= task["season_end"] and not day.endswith("02-29"):
-                rows.append(dict(row, year=year, day_offset=offset(day, task)))
+            if task["search_start"] <= day <= task["search_end"] and not day.endswith("02-29"):
+                rows.append(dict(row, year=year, day_offset=offset(day, task),
+                                 in_season=task["season_start"] <= day <= task["season_end"]))
     if not args.reuse and not args.local and not args.landsat_only:
         rows.extend(modis_refs(tasks, rows, grid, cache))
     print(f"清点 {len(rows)} 景，网格 {grid['width']} × {grid['height']}", flush=True)
@@ -323,7 +342,7 @@ def run(args):
             row["coordinated"] = not args.local_native
     screen(selected, grid, mask, review)
     background = []
-    if not any(r["qc_counts"][0] for r in selected):
+    if not any(r["in_season"] and r["qc_counts"][0] for r in selected):
         background = coverage_gate.nearby_sources(
             tasks, assets, not (args.local or args.reuse), geometry, grid, mask, out
         )
@@ -384,7 +403,7 @@ def run(args):
     for year, task in tasks.items():
         print("重建", year, flush=True)
         others = [
-            group
+            [r for r in group if r["in_season"]]
             for y, group in by_year.items()
             if y != year
         ]
@@ -472,6 +491,7 @@ def main(agent=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shp", type=Path, required=True)
     parser.add_argument("--years", type=year_list, required=True, help="2000:2025 或 2012,2018")
+    parser.add_argument("--support", nargs=2, metavar=("START", "END"), help="辅助期，须包含成图季")
     parser.add_argument("--season", nargs=2, metavar=("START", "END"), help="06-01 09-30")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--local-native", action="store_true", help="本地六带为未协调的原生 Landsat SR")

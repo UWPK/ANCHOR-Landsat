@@ -26,22 +26,45 @@ from zones import read_zones, shp_path
 BANDS = ("Blue", "Green", "Red", "NIR", "SWIR1", "SWIR2")
 
 
-def plan(shp, years, season):
+def plan(shp, years, season, support=None, *, offline=False, previous=None):
     path = shp_path(str(shp), Path.cwd())
     info, _, _, geoms, _ = read_zones(dict(shp=str(path), site=path.stem))
     geom = geoms[0]
     lon, lat = geom.representative_point().coords[0]
+    calendar = None
     if not season:
-        season = ["06-01", "09-30"] if lat >= 0 else ["12-01", "03-31"]
+        if previous and previous.is_file():
+            saved = json.loads(previous.read_text("utf8"))
+            if saved["files"] == json.loads(json.dumps(info["files"])) and saved["shp"] == str(path.resolve()):
+                calendar = saved.get("calendar")
+                old = next(iter(saved["tasks"].values()))
+                season = [old["season_start"][5:], old["season_end"][5:]]
+                support = support or [old["search_start"][5:], old["search_end"][5:]]
+        if not calendar and not season and not offline:
+            from climate_calendar import calendar_for
+
+            calendar = calendar_for(mapping(geom), lat)
+        if calendar:
+            season = calendar["target"]
+            support = support or calendar["search"]
+        elif not season:
+            season = ["06-01", "09-30"] if lat >= 0 else ["12-01", "03-31"]
     period = list(month_days(season, "season"))
-    if "02-29" in period:
+    search = list(month_days(support or period, "support"))
+    if "02-29" in period + search:
         raise ValueError("季节端点请使用平年有效月日")
-    zone = dict(target_period=period, search_period=period)
+    if search == ["01-01", "12-31"] and period[0] > period[1]:
+        start = date.fromisoformat("2001-" + period[0])
+        search = [period[0], (start - timedelta(days=1)).strftime("%m-%d")]
+    zone = dict(target_period=period, search_period=search)
     tasks = {}
     for year in years:
         task = annual_dates(year, zone, "end")
         task["windows"] = expansion_windows(task)
         tasks[year] = task
+    first = next(iter(tasks.values()))
+    print("统一日历", calendar["climate"] if calendar else "指定或离线",
+          "中心日", first["center_date"][5:], "成图季", *period, "辅助期", *search, flush=True)
     crs = "EPSG:" + str((32600 if lat >= 0 else 32700) + min(60, int((lon + 180) // 6) + 1))
     if lat > 84 or lat < -80:
         crs = "EPSG:3413" if lat > 0 else "EPSG:3031"
@@ -63,7 +86,7 @@ def plan(shp, years, season):
     )
     if not mask.any():
         raise ValueError("研究区未覆盖任何 30 m 像元中心")
-    return tasks, geometry, grid, mask, info["files"]
+    return tasks, geometry, grid, mask, info["files"], calendar
 
 
 def offset(day, task):
@@ -136,12 +159,12 @@ def cloud_sources(tasks, geometry, cache):
         path = cache / f"catalog_{year}.json"
         if not path.exists():
             rows = []
-            end = date.fromisoformat(task["season_end"]) + timedelta(days=1)
+            end = date.fromisoformat(task["search_end"]) + timedelta(days=1)
             for sensor in ("L5", "L7", "L8", "L9"):
                 collection = (
                     ee.ImageCollection(sources[sensor])
                     .filterBounds(region)
-                    .filterDate(task["season_start"], end.isoformat())
+                    .filterDate(task["search_start"], end.isoformat())
                 )
                 pairs = collection.reduceColumns(
                     ee.Reducer.toList(2), ["system:index", "CLOUD_COVER"]
@@ -355,8 +378,8 @@ def modis_refs(tasks, rows, grid, cache):
             dates = (
                 ee.ImageCollection("MODIS/061/MOD09GA")
                 .filterDate(
-                    task["season_start"],
-                    (date.fromisoformat(task["season_end"]) + timedelta(days=1)).isoformat(),
+                    task["search_start"],
+                    (date.fromisoformat(task["search_end"]) + timedelta(days=1)).isoformat(),
                 )
                 .aggregate_array("system:index")
                 .getInfo()

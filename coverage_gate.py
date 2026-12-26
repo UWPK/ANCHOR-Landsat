@@ -20,12 +20,12 @@ def nearby_sources(tasks, assets, online, geometry, grid, mask, out):
     folder.mkdir(exist_ok=True)
     for year in sorted(set(range(1984, date.today().year + 1)) - tasks.keys(),
                        key=lambda y: (min(abs(y - requested) for requested in tasks), y)):
-        task = dict(season_start=str(year - int(start[:4] != end[:4])) + start[4:],
-                    season_end=str(year) + end[4:])
+        task = dict(search_start=str(year - int(start[:4] != end[:4])) + start[4:],
+                    search_end=str(year) + end[4:])
         candidates = cloud_sources({year: task}, geometry, folder) if online else assets
         rows = []
         for item in candidates:
-            if item["sensor"] == "MODIS" or not task["season_start"] <= item["day"] <= task["season_end"]:
+            if item["sensor"] == "MODIS" or not task["search_start"] <= item["day"] <= task["search_end"]:
                 continue
             day = date.fromisoformat(item["day"])
             rows.append(dict(item, id=len(rows) + 1, year=year, day_offset=day.toordinal()))

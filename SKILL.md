@@ -7,6 +7,8 @@ description: ANCHOR Landsat 根据 SHP 和年份生产跨年六带反射率、�
 
 从技能目录调用已有入口。使用现有 Conda 环境，本机优先 geepy12。全部年份一起传入。按任务替换路径，复用同一组生产参数。配置见 [README.md](README.md)。
 
+用户只需给 SHP 和年份。宿主选择新的输出目录。默认让工程自动选月，读取 plan.json 核对全序列中心月日一致。用户指定成图季时传 --season，扩大辅助资料范围用 --support，示例见 README.md。返工沿用原日历，汇报中心日、成图季和辅助期。
+
 1. 运行 agent.py check。host 由当前宿主亲自图审，MAIN 可以留空。使用已有 GEE 登录，按用户授权调用外部生图服务。
 2. 运行 agent.py --mode host --shp 区域.shp --years 2000:2025 --out 成果目录。过程文件位于同级 .成果目录.anchor。查看其中的全序列总览.png 和 review/图审记录.md 链接的逐年真彩页。
 3. 对明确污染的景，按 review/scenes.csv 编号，原命令追加 --exclude 8 10 重算，合并已有排除项。先完成排景再补绘。
