@@ -57,6 +57,15 @@ GEE 项目依次读取 EE_PROJECT、GEE_PROJECT 和 V5.0 的默认项目。可�
 
 Landsat 按原生 UInt16 DN 和三个 Byte 掩膜传输，本机执行 DN × 0.0000275 − 0.2，DN 0 保留为缺测。MODIS 按 Int16 传输，本机乘 0.0001。默认最多并发 6 景 Landsat 或 3 批 MODIS，ANCHOR_WORKERS 可设 1 至 8。临时网络错误仅对失败任务低并发续传一次。
 
+### MODIS 下载与坐标对齐（Agent 必读）
+
+[MOD09GA V6.1 产品手册](https://lpdaac.usgs.gov/documents/925/MOD09_User_Guide_V61.pdf)所述原始陆地瓦片采用正弦投影（Sinusoidal）。反射率和 QC_500m 标称 500 m，state_1km 标称 1 km。原始瓦片、工程下载缓存和计算网格的空间定义不同。
+
+1. **下载前**读取 plan.json 的 grid。SHP 转成 WGS84 几何用于定位。生产网格使用当地 UTM，极区使用 EPSG:3413 或 EPSG:3031。全序列沿用同一 CRS 和左上角像元外边界。禁止把经纬度当米或把原始正弦坐标直接标成 EPSG:4326。
+2. **云端输出**交给 seasonal_inputs.py 的 modis_refs。GEE 应用质量掩膜后，computePixels 显式传入主网格 crsCode、affineTransform 和 dimensions。下载步长为 480 m（16 × 30 m），X 为 +480、Y 为 −480，旋转项为 0，原点与主网格一致。宽、高分别为主网格宽、高除以 16 后向上取整。480 m 是工程采样间距。
+3. **本地读取**时，cache/MODIS_日期.tif 已经使用目标投影。pixels 通过 WarpedVRT 最近邻对齐到 30 m 主网格。保留 NoData，禁止再次指定正弦投影、直接拉伸数组或把上采样结果计为 Landsat 独立实测。
+4. **复用或发现错位时**，对照 plan.json 核对缓存的 CRS、仿射变换、宽高和覆盖范围。右侧及下侧各允许向外多覆盖不足 480 m。对齐后逐项核对 30 m 主网格的 CRS、变换、宽高。缓存不符时使用新输出目录重新下载，跳过旧缓存复用。外部原始瓦片须保留真实源 CRS 和变换，缺失时先从产品元数据恢复，禁止猜测坐标系。
+
 ## 缺陷区域参考影像
 
 只在发起补绘时取数。缺陷框与可编辑掩膜相交后，按有效位置外扩 16 像元并截到产品边界。三个来源并行请求，按同一裁片网格对齐。每个宿主提案只处理一个框，多个框按顺序批准后集中写回。独立模式在一轮内每年处理一个框。
