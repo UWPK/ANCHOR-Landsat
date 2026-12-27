@@ -1,4 +1,4 @@
-"""Build a candidate V1.0 error table from independent same-window reference SR."""
+"""Build a candidate V1.1 error table from independent same-window reference SR."""
 
 import argparse
 import json
@@ -79,7 +79,7 @@ def main():
             collect(pairs, err - old, [m0, d0, method, direction, component],
                     valid & ok & (component == c0))
         prior = current
-    table = dict(version="V1.0", source=args.source, metrics=METRICS, audit={},
+    table = dict(version="V1.1", source=args.source, metrics=METRICS, audit={},
                  references={str(y): str(p) for y, p in refs.items()})
     for name, groups in (("annual", annual), ("pairs", pairs)):
         table[name], table["audit"][name] = summarize(groups, name == "pairs")

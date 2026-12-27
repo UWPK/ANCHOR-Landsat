@@ -218,7 +218,7 @@ def download_jobs(function, jobs, cap=8):
 
 def fetch_all(rows, grid):
     unique = {Path(row["path"]): row for row in rows if row["sensor"] != "MODIS"}
-    download_jobs(partial(fetch, grid=grid), [r for path, r in unique.items() if not path.exists()])
+    download_jobs(partial(fetch, grid=grid), [r for path, r in unique.items() if not path.exists()], cap=3)
 
 
 def decode_landsat(arr):
@@ -259,7 +259,14 @@ def fetch(row, grid):
         tiled=True,
         compress="deflate",
     ) as dst:
-        for win in windows(grid):
+        from cloud_screen import TILE
+
+        tiles = row.get("cloud_stats", {}).get("tiles")
+        if tiles is not None:
+            tiles = set(tiles)
+        for index, win in enumerate(windows(grid, TILE)):
+            if tiles is not None and index not in tiles:
+                continue
             tr = dst.window_transform(win)
             request = dict(
                 dimensions=dict(width=win.width, height=win.height),
@@ -311,49 +318,118 @@ def pixels(row, grid, window=None, stats=False, screening=False):
     return sr
 
 
-def catalog(rows, grid, mask, folder, online):
+def coarse_reader(rows, grid):
+    """Cache one year's aligned native-size MODIS arrays, with a bounded RAM budget."""
+    import psutil
+
+    budget = min(384 * 1024**2, psutil.virtual_memory().available // 12)
+    data = {}
+    for row in rows:
+        with rio.open(row["path"]) as ds:
+            size = ds.width * ds.height * ds.count * 4
+            if (size > budget or ds.crs != grid["crs"] or ds.count != 6
+                    or ds.shape != ((grid["height"] + 15) // 16, (grid["width"] + 15) // 16)
+                    or ds.transform != grid["transform"] * rio.Affine.scale(16)):
+                continue
+            values = ds.read(masked=True, out_dtype="float32").filled(np.nan).transpose(1, 2, 0)
+            valid = np.isfinite(values).all(2) & (values >= -0.2).all(2) & (values <= 1.61).all(2)
+            values[~valid] = np.nan
+            data[row["day_offset"]] = values
+            budget -= size
+
+    def block(win):
+        y = np.arange(win.row_off, win.row_off + win.height) // 16
+        x = np.arange(win.col_off, win.col_off + win.width) // 16
+        index = np.ix_(y, x)
+        return {row["day_offset"]: data[row["day_offset"]][index]
+                if row["day_offset"] in data else pixels(row, grid, win) for row in rows}
+
+    return block
+
+
+def preview(row, grid, mask):
+    """Read only a display-sized array. Never expand a MODIS scene to 30 m here."""
     from PIL import Image
 
+    h, w = mask.shape
+    ratio = min(1, 240 / max(h, w))
+    height, width = max(1, round(h * ratio)), max(1, round(w * ratio))
+    shape = (height, width)
+    ys = ((np.arange(height) + 0.5) * h / height).astype(int)
+    xs = ((np.arange(width) + 0.5) * w / width).astype(int)
+    inside = mask[np.ix_(ys, xs)]
+    if row.get("preview") and row["preview"].is_file() and not row.get("qc_path"):
+        with Image.open(row["preview"]) as image:
+            view = np.array(image)
+        view[~inside] = 0
+        return Image.fromarray(view)
+    with rio.open(row["path"]) as ds:
+        with WarpedVRT(ds, **grid, dtype="float32", nodata=np.nan,
+                       resampling=Resampling.nearest) as vrt:
+            data = vrt.read([3, 2, 1], out_shape=(3, *shape), masked=True).filled(np.nan)
+    if row.get("qc_path"):
+        with rio.open(row["qc_path"]) as qc:
+            inside &= qc.read(1, out_shape=shape) == 0
+    data[:, ~inside] = 0
+    return Image.fromarray(np.uint8(np.clip(np.nan_to_num(data.transpose(1, 2, 0)) / 0.3, 0, 1) * 255))
+
+
+def scene_counts(row, grid, mask, weights):
+    if "cloud_stats" in row:
+        stats = row["cloud_stats"]
+        return stats["observed"], stats["valid"], stats["cloud"]
+    if row["sensor"] == "MODIS":
+        with rio.open(row["path"]) as ds:
+            if (ds.crs == grid["crs"] and ds.shape == weights.shape
+                    and ds.transform == grid["transform"] * rio.Affine.scale(16)):
+                values = ds.read(masked=True, out_dtype="float32").filled(np.nan)
+                valid = np.isfinite(values).all(0) & (values >= -0.2).all(0) & (values <= 1.61).all(0)
+                count = int(weights[valid].sum())
+                return count, count, None
+    seen_total = valid_total = cloud_total = 0
+    has_cloud = False
+    for win in windows(grid):
+        inside = mask[win.toslices()]
+        if not inside.any():
+            continue
+        _, valid, seen, cloud = pixels(row, grid, win, stats=True)
+        seen_total += int((seen & inside).sum())
+        valid_total += int((valid & inside).sum())
+        if cloud is not None:
+            has_cloud = True
+            cloud_total += int((cloud & seen & inside).sum())
+    return seen_total, valid_total, cloud_total if has_cloud else None
+
+
+def catalog(rows, grid, mask, folder, online):
     if online:
+        from cloud_screen import render_previews
+        render_previews(rows, grid, folder)
         fetch_all(rows, grid)
-    total = mask.sum()
-    with (folder / "scenes.csv").open("w", newline="", encoding="utf-8-sig") as f:
-        writer = csv.writer(f)
-        writer.writerow(
-            [
-                "id",
-                "day",
-                "sensor",
-                "asset",
-                "observed_km2",
-                "observed_fraction",
-                "scene_cloud_pct",
-                "roi_cloud_pct",
-                "valid_fraction",
-            ]
-        )
-        for i, row in enumerate(rows, 1):
-            row["id"] = i
-            a, valid, seen, cloud = pixels(row, grid, stats=True)
-            n = (seen & mask).sum()
-            cloud_pct = 100 * (cloud & seen & mask).sum() / n if n and cloud is not None else None
-            writer.writerow(
-                [
-                    i,
-                    row["day"],
-                    row["sensor"],
-                    row["asset"],
-                    n * 0.0009,
-                    n / total,
-                    row["cloud"],
-                    cloud_pct,
-                    (valid & mask).sum() / total,
-                ]
-            )
-            rgb = np.nan_to_num(a[:, :, [2, 1, 0]], nan=0.0)
-            img = Image.fromarray((np.clip(rgb / 0.3, 0, 1) * 255).astype("uint8"))
-            img.thumbnail((240, 240))
-            img.save(folder / f'{i:04}_{row["day"]}.png')
+    total = int(mask.sum())
+    weights = np.add.reduceat(mask, np.arange(0, mask.shape[0], 16), axis=0)
+    weights = np.add.reduceat(weights, np.arange(0, mask.shape[1], 16), axis=1)
+
+    def describe(item):
+        index, row = item
+        row["id"] = index
+        seen, valid, clouds = scene_counts(row, grid, mask, weights)
+        cloud_pct = 100 * clouds / seen if seen and clouds is not None else None
+        preview(row, grid, mask).save(folder / f'{index:04}_{row["day"]}.png')
+        return [index, row["day"], row["sensor"], row["asset"], seen * 0.0009,
+                seen / total, row["cloud"], cloud_pct, valid / total]
+
+    tmp = folder / "scenes.part"
+    with tmp.open("w", newline="", encoding="utf-8-sig") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["id", "day", "sensor", "asset", "observed_km2", "observed_fraction",
+                         "scene_cloud_pct", "roi_cloud_pct", "valid_fraction"])
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for record in pool.map(describe, enumerate(rows, 1)):
+                writer.writerow(record)
+                if record[0] % 10 == 0:
+                    stream.flush()
+    tmp.replace(folder / "scenes.csv")
 
 
 def modis_refs(tasks, rows, grid, cache):

@@ -1,4 +1,4 @@
-# ANCHOR Landsat V1.0
+# ANCHOR Landsat V1.1
 
 输入面 SHP 和年份，输出统一 30 m 网格上的年度反射率、真彩图和跨年变化。程序在全部处理结束后一次验收。每年区内六带完整率必须为 100%。
 
@@ -11,7 +11,7 @@ $pythonExe = Join-Path $env:CONDA_PREFIX 'python.exe'
 & $pythonExe -m pip install -r requirements.txt
 $env:EE_PROJECT = '你的云项目ID'
 & $pythonExe -c "import ee; ee.Authenticate()"
-& $pythonExe agent.py --mode host --shp 'D:/input/lake.shp' --years 2000:2025 --out 'D:/result/lake'
+& $pythonExe agent.py start --shp 'D:/input/lake.shp' --years 2000:2025 --out 'D:/result/lake'
 ```
 
 ## 主控方式
@@ -20,6 +20,25 @@ $env:EE_PROJECT = '你的云项目ID'
 - **standalone** 在命令行独立执行，MAIN 负责图审，启用 --edit-api 时加配 IMAGE。
 
 相同任务重复运行复用场景。变更研究区、季节或年份时指定新目录。--exclude 8 10 可按 review/scenes.csv 中的编号排景，--reject 8 mask.tif 仅排除该景同网格掩膜内的污染像元。
+
+## 长任务与会话接续
+
+宿主使用 start 一次启动独立生产进程，之后按 [SKILL.md](SKILL.md) 的执行协议持续调用 next。新会话提供同一输出目录即可接手。原有直接 --mode host 命令仍可用于前台手动生产。
+
+```powershell
+& $pythonExe agent.py next --out 'D:/result/lake' --wait 45
+```
+
+| stage | 下一步 |
+|---|---|
+| running | 静默继续 next，仅阶段变化或阻塞时汇报。cloud_checked 只统计含边界核验记录的清单，缓存数排除 .part.tif。每次最多等待 60 秒。 |
+| review | 用 prompt 和 pages 看图，按当前批次执行 decide。pass 推进下一年，revise 携带 --exclude 或 --apply 自动重算，旧批次决策失效。 |
+| blocked | 根据 log 查清原因，处理后用 resume 恢复，复用已缓存影像。 |
+| done | 全年数值验收及图审完成，交付年度三文件。 |
+
+固定审查规则与工作流构成长期知识。plan.json 保存日历与网格，输出目录同级的 .lake.anchor.json 保存任务参数、批次、排景与决策历史。每次图审只提取当前年度的统计、最近三条同年记录及证据页，并附跨年总览。可用 --goal 传入额外图审要求。独立模式的决策记录位于 review/actions.json。任务记录留在本机，完成后保留小型状态文件供查询。
+
+后台进程独立于每次 next 调用。宿主若关闭整个进程树，下一次 next 可识别中断。修复后 resume 从已保存的输入重新生产。宿主图审需要活跃对话或宿主调度器唤醒。无宿主值守时可选 standalone 并配置 MAIN。生产阶段已生成的文件在图审通过前属于待审结果。
 
 ## 模型接入
 
@@ -36,7 +55,7 @@ $env:EE_PROJECT = '你的云项目ID'
 & $pythonExe agent.py --shp 'D:/input/lake.shp' --years 2012,2018 --out 'D:/result/review' --mode standalone --edit-api
 ```
 
-独立模式发送全序列总览、逐景和分阶段真彩页。主控给出污染景号或补绘指令，程序核验景号、保留有效来源，集中返工一次并复审。--edit-api 允许发送局部底图、掩膜及多时相参考。补绘限于允许掩膜与细尺度参考覆盖的交集，主控复核候选图后写入展示层。单个缺陷框最大 160×160 个原始像元。调用失败时保留数值成果，接口状态见 review/actions.json。
+独立模式发送全序列总览、逐景和分阶段真彩页。主控给出污染景号或补绘指令，程序核验景号、保留有效来源，最多执行四轮图审（含初审），每次重算后复审。--edit-api 允许发送局部底图、掩膜及多时相参考。补绘限于允许掩膜与细尺度参考覆盖的交集，主控复核候选图后写入展示层。单个缺陷框最大 160×160 个原始像元。调用失败时保留数值成果，接口状态见 review/actions.json。
 
 ## 宿主操作
 
@@ -55,7 +74,7 @@ check 验证 GEE 连接及模型变量是否齐全。独立模式同理配置 SR
 
 GEE 项目依次读取 EE_PROJECT、GEE_PROJECT 和 V5.0 的默认项目。可用 GEE_WORKSTATION 指向 V5.0 目录，或在 agent.py 旁的 workstation.path 写一行目录路径。发布包省略本机路径与密钥。
 
-Landsat 按原生 UInt16 DN 和三个 Byte 掩膜传输，本机执行 DN × 0.0000275 − 0.2，DN 0 保留为缺测。MODIS 按 Int16 传输，本机乘 0.0001。默认最多并发 6 景 Landsat 或 3 批 MODIS，ANCHOR_WORKERS 可设 1 至 8。临时网络错误仅对失败任务低并发续传一次。
+Landsat 按原生 UInt16 DN 和三个 Byte 掩膜传输，本机执行 DN × 0.0000275 − 0.2，DN 0 保留为缺测。MODIS 按 Int16 传输，本机乘 0.0001。默认最多并发 3 景 Landsat、3 批 MODIS 或 2 批预览。ANCHOR_WORKERS 可向下限制网络并发。临时网络错误仅对失败任务低并发续传一次。
 
 ### MODIS 下载与坐标对齐（Agent 必读）
 
@@ -63,8 +82,32 @@ Landsat 按原生 UInt16 DN 和三个 Byte 掩膜传输，本机执行 DN × 0.0
 
 1. **下载前**读取 plan.json 的 grid。SHP 转成 WGS84 几何用于定位。生产网格使用当地 UTM，极区使用 EPSG:3413 或 EPSG:3031。全序列沿用同一 CRS 和左上角像元外边界。禁止把经纬度当米或把原始正弦坐标直接标成 EPSG:4326。
 2. **云端输出**交给 seasonal_inputs.py 的 modis_refs。GEE 应用质量掩膜后，computePixels 显式传入主网格 crsCode、affineTransform 和 dimensions。下载步长为 480 m（16 × 30 m），X 为 +480、Y 为 −480，旋转项为 0，原点与主网格一致。宽、高分别为主网格宽、高除以 16 后向上取整。480 m 是工程采样间距。
-3. **本地读取**时，cache/MODIS_日期.tif 已经使用目标投影。pixels 通过 WarpedVRT 最近邻对齐到 30 m 主网格。保留 NoData，禁止再次指定正弦投影、直接拉伸数组或把上采样结果计为 Landsat 独立实测。
+3. **本地读取**时，cache/MODIS_日期.tif 已经使用目标投影。标准缓存按块索引到 30 m 主网格，其余数据通过 WarpedVRT 最近邻对齐。保留 NoData，禁止再次指定正弦投影、直接拉伸数组或把上采样结果计为 Landsat 独立实测。
 4. **复用或发现错位时**，对照 plan.json 核对缓存的 CRS、仿射变换、宽高和覆盖范围。右侧及下侧各允许向外多覆盖不足 480 m。对齐后逐项核对 30 m 主网格的 CRS、变换、宽高。缓存不符时使用新输出目录重新下载，跳过旧缓存复用。外部原始瓦片须保留真实源 CRS 和变换，缺失时先从产品元数据恢复，禁止猜测坐标系。
+
+## 云端筛选与本地加速
+
+1. GEE 先查完整辅助期目录。按下方边界规则对齐研究区，再对每景 Landsat 汇总共同观测、云和有效像元。review/cloud_inventory.csv 保留全部候选，qa_tiles_checked 记录该景单独复核的分块数。有效像元数大于零即保留该景和有观测的块。复核后有效像元为零才跳过整景。[GEE 区域归约](https://developers.google.com/earth-engine/guides/reducers_reduce_region)
+2. 大图的 QA 真彩预览每批最多 8 景，GEE 输出长边 240 像元的 RGB，小图及缺失预览用本地降采样。正式计算保持 30 m。Landsat 请求块上限 1280 × 1280，六个 UInt16 和三个 Byte 共约 24.6 MB，低于 [computePixels 限额](https://developers.google.com/earth-engine/reference/rest/v1/projects.image/computePixels)。云端清单、缩略图和已完成的原景分别缓存。review/scenes.csv 只给进入生产的影像编号，排景以该表为准。
+3. MODIS 只取入选 Landsat 配对日和目标窗内所需日期。在 480 m 网格统计有效面积，每格权重取其覆盖的区内 30 m 像元数。逐年缓存粗网格，预算为可用内存的 1/12 且至多 384 MiB。按块用整型行列索引取值，非标准网格或超预算部分走 WarpedVRT。二次质控、同日去重、传感器校准、逐窗口支撑、随机森林和最终验收使用本地主网格，保留逐景返工能力。
+4. 本地清单采用 3 个读线程，随机森林默认 2 个工作线程，ANCHOR_RF_JOBS 可设 1 至 4。GPU 可用且显存余量至少 768 MiB 时，大块六带几何中位数可由 CuPy 执行，小块和无 GPU 环境走 NumPy。设置 ANCHOR_GPU=0 强制 CPU。Windows 机器可在独立 Conda 环境安装[匹配 CUDA 的 CuPy](https://docs.cupy.dev/en/latest/install.html)。本机另支持 Python 3.12 在 %LOCALAPPDATA%/ANCHOR-Landsat/cuda11-py312 下的独立运行库。发布包只含源码与工作流。[cuGeo Raster 安装说明](https://nvidia.github.io/cugeo/raster/how-to/install.html)以 Linux 为前提。
+
+### 边界像元对齐
+
+- 以 SHP 在本地 30 m 主网格的像元中心掩膜为准。每批新场景共用一次掩膜比对。按 1280 像元分块读取 GEE 单带研究区掩膜，对照本地掩膜逐像元查找遗漏和多计位置，覆盖孔洞、多面和跨块边缘。即使像元总数相等也执行位置核对。
+- 按整型行列号在 GEE 补回遗漏像元并去掉多计像元。再读修正块验证。统计使用完整网格矩形及修正后的掩膜，避免原矢量边界二次裁切。review/boundary.json 记录本地像元数、补入数、移除数、提交修正数及需局部复核的块。
+- 每批修正 4096 个位置，多批合成一张掩膜供全批影像复用。每个分块的区内像元数仅计算一次。超出单次请求预算（32 批）的块、修正复核不一致的块、云端缺组或分块像元数异常的块，单独读取 observed、cloud、valid 三个字节掩膜，按本地范围重算。其他块继续使用云端结果。云端请求失败时保留已完成记录，恢复后重试。
+- 新任务使用新输出目录。V1.1 下载阶段中断且尚未排景的任务可沿用原目录 resume。已完成下载的原景可复用，旧版缺少边界核验记录的逐景统计会重新计算。已有排景或局部掩膜时先核对新清单的资产与景号对应关系。--reuse 只回放已有清单，无法补回旧清单之外的影像。
+
+## 单侧时间校正与跨年使用
+
+每年使用同一中心月日与目标窗。每个目标日先保护该日实测，双侧有值时按实际时间间隔插值。单侧观测借鉴 [Gao 等（2006）STARFM](https://modis.gsfc.nasa.gov/sci_team/pubs/abstract.php?id=02614) 的时间差分项，采用以下工程实现。
+
+    目标日估计 = 锚点日 Landsat + 目标日 MODIS − 锚点日 MODIS
+
+- 单侧取最近的可配对锚点，两个日期均须通过 MODIS 质量检查，六带共同有效且修正后在工程反射率范围内。无配对时该像元当日放弃单侧估计。训练和预测使用相同限制。实际 L7 扫描缺口修补仍作为估计锚点。
+- 先在目标窗内对有支撑的逐日结果按距中心日权重取几何中位数。整窗无细尺度候选时，依次使用目标窗 MODIS 加权几何中位数、其他任务年份同一目标窗的历史中位数、区内空间补全。若整区无供体，先查任务年份之外的同窗数据。历史背景仅取目标窗，禁止把整季中位数当作同期背景。
+- QA 第 1 带记录来源，第 2 带记录观测支撑，第 3 带为窗内实测天数，第 6 带为实测权重（除以 10000）。第 3 类当年估计包含粗分辨率回退。历史或空间补全像元用于连续展示，跨年变化统计应区分这些来源。统一目标日可以约束日期漂移，无法消除混合像元、突发地表变化和观测稀疏的影响。
 
 ## 缺陷区域参考影像
 
@@ -81,7 +124,7 @@ Landsat 和同期 Sentinel-2 决定补绘可用位置，MODIS 辅助色调。底
 1. 合并研究区面，按 30 m 像元中心定义区内范围。在线生产按下方规则为整个研究区确定一套日历，每年共用成图季中点和前后各 20 天的目标窗，短季裁到季内。
 2. 获取 Landsat 5、7、8、9 Collection 2 Level-2，结合云影缓冲和时间序列筛查。原生反射率按 L5→L7、L7→L8/9 分段检查，独立验证通过才转换。结果见 sensor_links.json 和 scale.json。
 3. 同日去重，L7 扫描缺口先用同年邻期和邻域实测补估。以时序估计和 MODIS 为基础，用窗口外合格样本训练随机森林校正残差。保留目标日实测，按距中心日的权重取六带几何中位数。
-4. 空洞使用其他年份同期背景，局部缺测扩大到该年生长季。整组缺少有效细尺度观测时按年份距离搜索相邻季节。最后从研究区内最近的完整像元复制整组六带。全部资料均无有效供体时返回输入错误。
+4. 目标窗无有效细尺度候选时按下方顺序回退。整年无可用供体时按年份距离查找其他年份同一目标窗。最后从研究区内最近的完整像元复制整组六带。全部资料均无有效供体时返回输入错误。
 5. 图审及返工结束后，Python 逐块复读最终 SR 和 QA，检查坐标系、网格、波段顺序、区外 NoData、区内六带有限值和来源码。验收失败返回非零退出码。
 
 ## 交付与清理
@@ -94,7 +137,7 @@ Landsat 和同期 Sentinel-2 决定补绘可用位置，MODIS 辅助色调。底
 |2018_QA.tif|唯一质量图。第 1 带按 1 至 6 表示全实测、混合、当年估计、历史背景、缺失、空间补全。第 2 至 12 带保留观测、时差、权重、尺度和误差标记。第 13 带 preview_edit 标记展示补绘位置。references 标签记录已用补绘参考|
 |2018.png|真彩预览，长边最多 2048 像素|
 
-例如 --out D:/result/lake，过程目录为 D:/result/.lake.anchor。逐年导出后回收临时内存。宿主图审全部 pass 或 limited、独立模式全部 pass 时自动清理。失败或待审任务保留复算资料。--keep-work 可保留全套过程数据用于复查或 --reuse。清理完成后重新生产需使用新输出目录。
+例如 --out D:/result/lake，过程目录为 D:/result/.lake.anchor。逐年导出后回收临时内存。托管宿主和独立模式逐年全部 pass 后自动清理。失败或待审任务保留复算资料。--keep-work 可保留全套过程数据用于复查或 --reuse。清理完成后重新生产需使用新输出目录。
 
 ```powershell
 & $pythonExe agent.py clean --out 'D:/result/lake'

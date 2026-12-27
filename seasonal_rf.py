@@ -2,6 +2,8 @@
 
 from collections.abc import Mapping
 
+import os
+
 import numpy as np
 from sklearn.ensemble import RandomForestRegressor
 
@@ -62,7 +64,6 @@ def _make_baseline(
     valid,
     coarse_series,
     coarse_targets,
-    history,
 ):
     """Construct a six-band baseline for every pixel and target day."""
     target_count = targets.size
@@ -72,10 +73,14 @@ def _make_baseline(
         return baseline
 
     previous, following = _nearest_indices(days, valid, targets)
-    history_values = (
-        history if history is not None else np.full((pixel_count, 6), np.nan, dtype=np.float32)
-    )
-
+    # If the closest single-sided date has no match, use the closest paired date.
+    paired = valid & np.isfinite(coarse_series).all(2)
+    if paired.any() and not np.array_equal(paired, valid):
+        paired_before, paired_after = _nearest_indices(days, paired, targets)
+        left_only = (previous >= 0) & (following < 0) & (paired_before >= 0)
+        right_only = (following >= 0) & (previous < 0) & (paired_after >= 0)
+        previous[left_only] = paired_before[left_only]
+        following[right_only] = paired_after[right_only]
     for target_idx, target_day in enumerate(targets):
         left_row = previous[target_idx]
         right_row = following[target_idx]
@@ -100,31 +105,23 @@ def _make_baseline(
             right_values[right_columns] = values[rows, right_columns]
             right_coarse[right_columns] = coarse_series[rows, right_columns]
 
-        left_adjusted = left_values.copy()
-        left_correction = (
-            np.isfinite(left_values) & np.isfinite(left_coarse) & np.isfinite(target_coarse)
-        )
-        left_adjusted[left_correction] = (
-            left_values[left_correction]
-            + target_coarse[left_correction]
-            - left_coarse[left_correction]
-        )
+        # STARFM temporal difference term. Never mix corrected and uncorrected bands.
+        def adjust(anchor, reference):
+            paired = np.isfinite(reference).all(1) & np.isfinite(target_coarse).all(1)
+            corrected = anchor.copy()
+            corrected[paired] += target_coarse[paired] - reference[paired]
+            paired &= ((corrected >= -0.2) & (corrected <= 1.61)).all(1)
+            corrected[~paired] = anchor[~paired]
+            return corrected, paired
 
-        right_adjusted = right_values.copy()
-        right_correction = (
-            np.isfinite(right_values) & np.isfinite(right_coarse) & np.isfinite(target_coarse)
-        )
-        right_adjusted[right_correction] = (
-            right_values[right_correction]
-            + target_coarse[right_correction]
-            - right_coarse[right_correction]
-        )
+        left_adjusted, left_pair = adjust(left_values, left_coarse)
+        right_adjusted, right_pair = adjust(right_values, right_coarse)
 
         result = np.full((pixel_count, 6), np.nan, dtype=np.float32)
         both = has_left & has_right
-        only_left = has_left & ~has_right
-        only_right = ~has_left & has_right
-        neither = ~has_left & ~has_right
+        only_left = has_left & ~has_right & left_pair
+        only_right = ~has_left & has_right & right_pair
+
 
         if np.any(both):
             left_day = days[left_row[both]]
@@ -136,9 +133,7 @@ def _make_baseline(
             result[only_left] = left_adjusted[only_left]
         if np.any(only_right):
             result[only_right] = right_adjusted[only_right]
-        if np.any(neither):
-            fallback = np.where(np.isfinite(target_coarse), target_coarse, history_values)
-            result[neither] = fallback[neither]
+
 
         baseline[target_idx] = result
 
@@ -167,59 +162,103 @@ def _merge_reservoir(current_x, current_y, current_priority, new_x, new_y, rng):
     return all_x[keep], all_y[keep], all_priority[keep]
 
 
+_GPU_DISABLED = False
+_DLLS = []
+
+
+def gpu_backend():
+    """Load optional CuPy lazily, keeping the existing Conda environment intact."""
+    global _GPU_DISABLED
+    if _GPU_DISABLED or os.getenv("ANCHOR_GPU", "auto") == "0":
+        return None
+    try:
+        import sys
+        from pathlib import Path
+
+        local = Path(os.getenv("LOCALAPPDATA", ".")) / "ANCHOR-Landsat" / "cuda11-py312"
+        if os.name == "nt" and sys.version_info[:2] == (3, 12) and local.is_dir() and not _DLLS:
+            sys.path.append(str(local))
+            toolkit = local / "nvidia"
+            os.environ["CUDA_PATH"] = str(toolkit / "cuda_runtime")
+            for library in ("cuda_runtime", "cuda_nvrtc"):
+                bin_dir = str(toolkit / library / "bin")
+                os.environ["PATH"] = bin_dir + os.pathsep + os.environ["PATH"]
+                _DLLS.append(os.add_dll_directory(bin_dir))
+        import cupy as cp
+        if cp.cuda.runtime.getDeviceCount() and cp.cuda.runtime.memGetInfo()[0] >= 768 * 1024**2:
+            return cp
+    except (ImportError, OSError, RuntimeError, MemoryError) as error:
+        print("使用 CPU", type(error).__name__, flush=True)
+    _GPU_DISABLED = True
+    return None
+
+
 def _weighted_geometric_median(points, weights, valid):
+    global _GPU_DISABLED
+    cp = gpu_backend() if points.shape[1] >= 4096 else None
+    if cp is not None:
+        try:
+            result = _median(cp.asarray(points), cp.asarray(weights), cp.asarray(valid), cp)
+            return cp.asnumpy(result)
+        except (ImportError, OSError, RuntimeError, MemoryError, cp.cuda.compiler.CompileException) as error:
+            _GPU_DISABLED = True
+            print("GPU 不可用，后续使用 CPU", type(error).__name__, flush=True)
+    return _median(points, weights, valid, np)
+
+
+def _median(points, weights, valid, xp):
     """Weighted geometric median in six dimensions, using modified Weiszfeld updates."""
     target_count, pixel_count, _ = points.shape
-    output = np.full((pixel_count, 6), np.nan, dtype=np.float64)
+    output = xp.full((pixel_count, 6), xp.nan, dtype=xp.float64)
     if target_count == 0 or pixel_count == 0:
         return output
 
-    point_values = np.where(valid[:, :, None], points, 0.0).astype(np.float64)
-    effective_weights = np.where(valid, weights[:, None], 0.0).astype(np.float64)
+    point_values = xp.where(valid[:, :, None], points, 0.0).astype(xp.float64)
+    effective_weights = xp.where(valid, weights[:, None], 0.0).astype(xp.float64)
     total_weight = effective_weights.sum(axis=0)
     has_value = total_weight > 0.0
-    if not np.any(has_value):
+    if not xp.any(has_value):
         return output
 
-    denominator = np.where(has_value, total_weight, 1.0)
-    estimate = np.sum(effective_weights[:, :, None] * point_values, axis=0)
+    denominator = xp.where(has_value, total_weight, 1.0)
+    estimate = xp.sum(effective_weights[:, :, None] * point_values, axis=0)
     estimate /= denominator[:, None]
     active = has_value.copy()
 
     for _ in range(256):
-        if not np.any(active):
+        if not xp.any(active):
             break
         difference = point_values - estimate[None, :, :]
-        distance = np.sqrt(np.sum(difference * difference, axis=2))
+        distance = xp.sqrt(xp.sum(difference * difference, axis=2))
         coincident = distance <= 1e-12
-        coincident_weight = np.sum(effective_weights * coincident, axis=0)
-        noncoincident_weight = np.where(coincident, 0.0, effective_weights)
-        safe_distance = np.maximum(distance, 1e-300)
+        coincident_weight = xp.sum(effective_weights * coincident, axis=0)
+        noncoincident_weight = xp.where(coincident, 0.0, effective_weights)
+        safe_distance = xp.maximum(distance, 1e-300)
 
         inverse_distance = noncoincident_weight / safe_distance
-        inverse_total = np.sum(inverse_distance, axis=0)
-        standard_update = np.sum(inverse_distance[:, :, None] * point_values, axis=0)
-        standard_update /= np.where(inverse_total > 0.0, inverse_total, 1.0)[:, None]
+        inverse_total = xp.sum(inverse_distance, axis=0)
+        standard_update = xp.sum(inverse_distance[:, :, None] * point_values, axis=0)
+        standard_update /= xp.where(inverse_total > 0.0, inverse_total, 1.0)[:, None]
 
-        gradient = np.sum(
+        gradient = xp.sum(
             noncoincident_weight[:, :, None] * difference / safe_distance[:, :, None],
             axis=0,
         )
-        gradient_norm = np.sqrt(np.sum(gradient * gradient, axis=1))
+        gradient_norm = xp.sqrt(xp.sum(gradient * gradient, axis=1))
         at_optimum = active & (gradient_norm <= coincident_weight * (1.0 + 1e-12) + 1e-15)
         active[at_optimum] = False
-        moving = np.flatnonzero(active & has_value)
+        moving = xp.flatnonzero(active & has_value)
         if moving.size == 0:
             break
 
-        ratios = coincident_weight[moving] / np.maximum(gradient_norm[moving], 1e-300)
-        ratios = np.minimum(ratios, 1.0)
+        ratios = coincident_weight[moving] / xp.maximum(gradient_norm[moving], 1e-300)
+        ratios = xp.minimum(ratios, 1.0)
         old_estimate = estimate[moving]
         new_estimate = (1.0 - ratios[:, None]) * standard_update[moving] + ratios[
             :, None
         ] * old_estimate
-        step = np.sqrt(np.sum((new_estimate - old_estimate) ** 2, axis=1))
-        scale = 1.0 + np.sqrt(np.sum(old_estimate * old_estimate, axis=1))
+        step = xp.sqrt(xp.sum((new_estimate - old_estimate) ** 2, axis=1))
+        scale = 1.0 + xp.sqrt(xp.sum(old_estimate * old_estimate, axis=1))
         converged = step <= 1e-7 * scale
         estimate[moving] = new_estimate
         active[moving[converged]] = False
@@ -300,11 +339,7 @@ def reconstruct(days, values, offsets, coarse=None, history=None, anchors=None, 
         if training_values.shape != value_array.shape:
             raise ValueError("训练影像和实测序列须逐日对齐")
         train_values = training_values.reshape(flat_values.shape)
-    flat_history = (
-        history_values.reshape(height, width, 6).reshape(pixel_count, 6)
-        if history_values is not None
-        else None
-    )
+    flat_history = history_values
 
     target_date_set = set(offset_array.tolist())
     training_rows = np.array(
@@ -348,11 +383,6 @@ def reconstruct(days, values, offsets, coarse=None, history=None, anchors=None, 
             targets = day_array[rows]
             coarse_series = coarse_series_for_chunk(start, end, chunk_pixels)
             coarse_targets = coarse_for_targets(targets, start, end, chunk_pixels)
-            chunk_history = (
-                np.asarray(flat_history[start:end], dtype=np.float32)
-                if flat_history is not None
-                else None
-            )
             baseline = _make_baseline(
                 targets,
                 day_array,
@@ -360,7 +390,6 @@ def reconstruct(days, values, offsets, coarse=None, history=None, anchors=None, 
                 valid,
                 coarse_series,
                 coarse_targets,
-                chunk_history,
             )
             observed = chunk_values[rows]
             usable = valid[rows] & np.all(np.isfinite(baseline), axis=2)
@@ -380,7 +409,7 @@ def reconstruct(days, values, offsets, coarse=None, history=None, anchors=None, 
             min_samples_leaf=12,
             max_features=0.7,
             random_state=_RANDOM_STATE,
-            n_jobs=1,
+            n_jobs=max(1, min(4, int(os.getenv("ANCHOR_RF_JOBS", "2")))),
         )
         model.fit(train_x, train_y)
         lower, upper = train_x.min(0), train_x.max(0)
@@ -392,19 +421,17 @@ def reconstruct(days, values, offsets, coarse=None, history=None, anchors=None, 
 
     day_to_row = {day: row for row, day in enumerate(day_array.tolist())}
     if offset_array.size:
-        for start in range(0, pixel_count, _PIXEL_CHUNK):
-            end = min(start + _PIXEL_CHUNK, pixel_count)
+        chunk = _PIXEL_CHUNK
+        if pixel_count >= 4096 and n_days <= 100 and gpu_backend() is not None:
+            chunk = 8192
+        for start in range(0, pixel_count, chunk):
+            end = min(start + chunk, pixel_count)
             chunk_pixels = end - start
             measured = np.isfinite(flat_values[:, start:end, :]).all(2)
             chunk_values = np.asarray(prediction_values[:, start:end, :], dtype=np.float32)
             valid = np.all(np.isfinite(chunk_values), axis=2)
             coarse_series = coarse_series_for_chunk(start, end, chunk_pixels)
             coarse_targets = coarse_for_targets(offset_array, start, end, chunk_pixels)
-            chunk_history = (
-                np.asarray(flat_history[start:end], dtype=np.float32)
-                if flat_history is not None
-                else None
-            )
             baseline = _make_baseline(
                 offset_array,
                 day_array,
@@ -412,7 +439,6 @@ def reconstruct(days, values, offsets, coarse=None, history=None, anchors=None, 
                 valid,
                 coarse_series,
                 coarse_targets,
-                chunk_history,
             )
 
             protected = np.zeros((offset_array.size, chunk_pixels), dtype=bool)
@@ -450,6 +476,19 @@ def reconstruct(days, values, offsets, coarse=None, history=None, anchors=None, 
             )
 
             median = _weighted_geometric_median(candidate, kernel_weights, candidate_valid)
+            # Only fall back when the whole window lacks a fine-scale candidate.
+            missing = ~np.isfinite(median).all(1)
+            if missing.any():
+                coarse_valid = np.isfinite(coarse_targets).all(2) & missing[None, :]
+                usable = coarse_valid.any(0)
+                if usable.any():
+                    median[usable] = _weighted_geometric_median(
+                        coarse_targets[:, usable], kernel_weights, coarse_valid[:, usable]
+                    )
+                    covered_weight[start:end][usable] = (kernel_weights @ coarse_valid[:, usable]) / full_weight
+                historical = missing & ~usable
+                if flat_history is not None:
+                    median[historical] = flat_history[start:end][historical]
             flat_result[start:end] = median.astype(np.float32)
 
     return (

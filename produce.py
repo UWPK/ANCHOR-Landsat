@@ -1,4 +1,4 @@
-"""ANCHOR Landsat V1.0 年度反射率生产。"""
+"""ANCHOR Landsat V1.1 年度反射率生产。"""
 
 import coverage_gate
 
@@ -14,6 +14,7 @@ import rasterio as rio
 from rasterio.windows import Window
 
 from seasonal_inputs import (
+    coarse_reader,
     BANDS,
     plan,
     local_sources,
@@ -75,7 +76,7 @@ def support(days, valid, left, right):
     return np.select([same, before & after, before, after], [1, 2, 3, 4], default=5)
 
 
-def quality(days, values, offsets, sr, obs, covered, component, source_id, coarse_data):
+def quality(days, values, offsets, sr, obs, covered, component, source_id):
     valid = np.isfinite(values[:, :, :, 0])
     d = days[:, None, None]
     active = valid & (d >= offsets[0]) & (d <= offsets[-1])
@@ -85,10 +86,7 @@ def quality(days, values, offsets, sr, obs, covered, component, source_id, coars
     first = np.min(np.where(active, d, 999), axis=0, initial=999)
     last = np.max(np.where(active, d, -999), axis=0, initial=-999)
     lag = np.min(np.where(valid, abs(d), 999), axis=0, initial=999)
-    current = valid.any(0)
-    for d in offsets:
-        if d in coarse_data:
-            current |= np.isfinite(coarse_data[d]).all(2)
+    current = covered > 0
     method = np.select(
         [~np.isfinite(sr[:, :, 0]), obs >= 0.999999, obs > 0, current], [5, 1, 2, 3], default=4
     )
@@ -122,6 +120,7 @@ def produce(year, task, rows, others, coarse, grid, mask, scale, out, errors, pa
     focus = min(usable, key=lambda r: abs(r["day_offset"]), default=None)
     original = np.zeros((*mask.shape, 3), dtype="uint8")
     repaired = np.zeros_like(original)
+    read_coarse = coarse_reader(coarse, grid)
     for core in windows(grid, block):
         region = core.toslices()
         if not mask[region].any():
@@ -171,36 +170,34 @@ def produce(year, task, rows, others, coarse, grid, mask, scale, out, errors, pa
             cls = support(days, all_valid, offset(w["start"], task), offset(w["end"], task))
             counts[i] += np.bincount(cls[inner][mask[region]], minlength=6)[1:]
         history = None
-        if not valid.any(0).all() and others:
+        target_seen = valid[np.isin(days, offsets)].any(0)
+        bracket = valid[days < 0].any(0) & valid[days > 0].any(0)
+        if (mask[region] & ~(target_seen | bracket)[inner]).any() and others:
             stack = []
             for group in others:
                 if group:
                     old_days, old = daily(group, grid, win, scale)
                     with warnings.catch_warnings():
                         warnings.simplefilter("ignore", RuntimeWarning)
-                        near = abs(old_days) <= 20
                         median = np.nanmedian(old, axis=0)
-                        if near.any() and not near.all():
-                            primary = np.nanmedian(old[near], axis=0)
-                            covered = np.isfinite(primary).all(2)
-                            median[covered] = primary[covered]
                         stack.append(median)
             if stack:
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", RuntimeWarning)
                     history = np.nanmedian(np.stack(stack), axis=0)
-        coarse_data = {r["day_offset"]: pixels(r, grid, win) for r in coarse}
+        coarse_data = read_coarse(win)
         sr, obs, covered = reconstruct(
             days, values, offsets, coarse=coarse_data or None, history=history,
             anchors=anchors, training_values=training,
         )
         annual[region] = sr[inner]
-        qa[region] = quality(days, values, offsets, sr, obs, covered, component, year, coarse_data)[
+        qa[region] = quality(days, values, offsets, sr, obs, covered, component, year)[
             inner
         ]
     annual[~mask] = np.nan
     qa[~mask] = -9999
-    used = coverage_gate.complete(annual, qa, mask, grid, background)
+    donors = [] if np.isfinite(annual[mask]).all(1).any() else background()
+    used = coverage_gate.complete(annual, qa, mask, grid, donors)
     sigma = error_lookup(qa, errors)
     sigma[(qa[:, :, 0] >= 4) | ~mask] = np.nan
     qa[:, :, 10][mask] = np.isfinite(sigma).all(2)[mask]
@@ -272,7 +269,7 @@ def run(args):
         raise ValueError("周边在线平差需要 GEE 原景 ID")
     expand_scale = args.expand_scale or not (args.local or args.reuse)
     config = {
-        "version": "V1.0",
+        "version": "V1.1",
         "expand_scale": bool(expand_scale),
         "local_native": args.local_native,
         "shp": str(args.shp.resolve()),
@@ -299,6 +296,8 @@ def run(args):
     review.mkdir(exist_ok=True)
     status = out / "status.json"
     save_json(status, {"complete": False})
+    progress = out / "progress.json"
+    save_json(progress, dict(step="catalog", years=args.years))
     errors = load_errors(args.errors)
     if args.reuse:
         assets = replay_sources(args.reuse, config, cache)
@@ -313,10 +312,17 @@ def run(args):
             if task["search_start"] <= day <= task["search_end"] and not day.endswith("02-29"):
                 rows.append(dict(row, year=year, day_offset=offset(day, task),
                                  in_season=task["season_start"] <= day <= task["season_end"]))
+    if not args.reuse and not args.local:
+        from cloud_screen import screen_cloud
+
+        save_json(progress, dict(step="cloud_qa", landsat_total=len(rows)))
+        rows = screen_cloud(rows, geometry, grid, mask, review)
     if not args.reuse and not args.local and not args.landsat_only:
+        save_json(progress, dict(step="modis", landsat_total=len(rows)))
         rows.extend(modis_refs(tasks, rows, grid, cache))
     print(f"清点 {len(rows)} 景，网格 {grid['width']} × {grid['height']}", flush=True)
     rows.sort(key=lambda r: (r["day"], r["sensor"], r["asset"]))
+    save_json(progress, dict(step="download_qc", landsat_total=sum(r["sensor"] != "MODIS" for r in rows)))
     catalog(rows, grid, mask, review, not (args.local or args.reuse))
     from seasonal_delivery import contact_sheets, area_summary, observed_pairs
 
@@ -340,12 +346,16 @@ def run(args):
     if args.local:
         for row in selected:
             row["coordinated"] = not args.local_native
+    save_json(progress, dict(step="screen_calibrate"))
     screen(selected, grid, mask, review)
-    background = []
-    if not any(r["in_season"] and r["qc_counts"][0] for r in selected):
-        background = coverage_gate.nearby_sources(
+    from functools import lru_cache
+
+    @lru_cache(maxsize=1)
+    def background():
+        return coverage_gate.nearby_sources(
             tasks, assets, not (args.local or args.reuse), geometry, grid, mask, out
         )
+
     from scale_context import expanded_scale, describe_context
     audit = {}
     if expand_scale and required_links(selected):
@@ -379,7 +389,7 @@ def run(args):
     save_json(out / "scale.json", scale)
     by_year = {y: [r for r in selected if r["year"] == y] for y in tasks}
     lines = [
-        "# ANCHOR Landsat V1.0 年度交付记录",
+        "# ANCHOR Landsat V1.1 年度交付记录",
         "",
         "[六带覆盖验收](验收结果.csv)",
         "",
@@ -401,9 +411,10 @@ def run(args):
     pairs = []
     previous = None
     for year, task in tasks.items():
+        save_json(progress, dict(step="reconstruct", year=year))
         print("重建", year, flush=True)
         others = [
-            [r for r in group if r["in_season"]]
+            [r for r in group if tasks[y]["target_start"] <= r["day"] <= tasks[y]["target_end"]]
             for y, group in by_year.items()
             if y != year
         ]
@@ -514,12 +525,14 @@ def main(agent=None):
     args.out.mkdir(parents=True, exist_ok=True)
     lock = args.out / ".running"
     with lock.open("x") as guard:
-        guard.write(str(args.years))
+        import os
+        guard.write(f"worker:{os.getpid()}")
     try:
         existing = set(args.out.rglob("*")) if agent else set()
         grid, mask = run(args)
         if agent and args.review_api:
             agent.review(args, run)
+        save_json(args.out / "progress.json", dict(step="verify_publish"))
         coverage_gate.accept(args.out.resolve(), args.years, grid, mask)
         if agent:
             handoff.publish(args.out, args.delivery, args.years, existing)

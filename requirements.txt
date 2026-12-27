@@ -9,3 +9,4 @@ shapely>=2
 Pillow>=10
 earthengine-api>=1.5
 requests>=2.31
+psutil>=5.9

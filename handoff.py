@@ -92,6 +92,7 @@ def publish(folder, target, years, existing):
                     file.unlink(missing_ok=True)
             raise
     save_json(folder / "products.json", dict(target=str(target), years=years,
+              run=json.loads((folder / "status.json").read_text("utf8"))["visual_run"],
               files=json.loads((folder / "products.json").read_text("utf8"))["files"]
               if (folder / "products.json").exists() else {}))
     track(folder, existing)

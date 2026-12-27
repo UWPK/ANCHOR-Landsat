@@ -142,7 +142,9 @@ def wayback(grid, center):
 def google(grid, center):
     exe = os.getenv("ANCHOR_GE_EXE") or shutil.which("GEHistoricalImagery")
     if not exe:
-        exe = str(Path(__file__).resolve().parent / "runtime/GE/gdal/GEHistoricalImagery.exe")
+        root = Path(__file__).resolve().parent
+        relative = "runtime/GE/gdal/GEHistoricalImagery.exe"
+        exe = str(root / relative if (root / relative).is_file() else root.parent / "V1.0" / relative)
     west, south, east, north = bounds(grid, "EPSG:4326")
     common = [f"--lower-left={south},{west}", f"--upper-right={north},{east}", "--zoom=15", "--parallel=3"]
     with TemporaryDirectory(prefix="anchor-ge-") as tmp:

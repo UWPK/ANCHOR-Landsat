@@ -10,7 +10,7 @@ import numpy as np
 import rasterio as rio
 from PIL import Image, ImageDraw, ImageOps
 
-from seasonal_inputs import pixels, save_json, windows
+from seasonal_inputs import preview, save_json, windows
 
 
 def rgb(sr):
@@ -38,10 +38,7 @@ def source_pages(folder, year, rows, grid, mask, training):
         before = dict(row)
         before.pop("qc_path")
         for name, source in (("QA", before), ("QC", row)):
-            view = rgb(pixels(source, grid))
-            view[~mask] = 0
-            thumb = Image.fromarray(view)
-            thumb.thumbnail((240, 240), Image.Resampling.NEAREST)
+            thumb = preview(source, grid, mask)
             role = " train" if name == "QC" and row["id"] in training else ""
             cells.append((f"{label} {name}{role}", thumb))
     for start in range(0, len(cells), 16):
@@ -98,19 +95,22 @@ def render(out, record):
     tmp.replace(out / "review/图审记录.md")
 
 
-def main():
+def main(argv=None, managed=False):
     parser = argparse.ArgumentParser(description="逐年查看所列图片后登记视觉结论")
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--year", required=True)
     parser.add_argument("--decision", required=True, choices=["pass", "limited", "revise"])
     parser.add_argument("--note", required=True)
-    args = parser.parse_args()
+    parser.add_argument("--run")
+    args = parser.parse_args(argv)
     out = handoff.locate(args.out)
     lock = out / ".running"
     lock.touch(exist_ok=False)
     try:
         existing = set(out.rglob("*"))
         status = json.loads((out / "status.json").read_text("utf8"))
+        if args.run and args.run != status["visual_run"]:
+            parser.error("图审批次已过期")
         if not status.get("complete") or not args.note.strip():
             parser.error("须完成计算并填写图审依据")
         path = out / "review" / f"visual_{status['visual_run']}.json"
@@ -127,7 +127,7 @@ def main():
         save_json(out / "status.json", status)
         if (out / "products.json").exists():
             handoff.track(out, existing)
-        cleanup = not status.get("keep_work") and all(v in ("pass", "limited") for v in status["visual"].values())
+        cleanup = not managed and not status.get("keep_work") and all(v in ("pass", "limited") for v in status["visual"].values())
     finally:
         lock.unlink(missing_ok=True)
     if cleanup and out != args.out and (out / "products.json").exists():

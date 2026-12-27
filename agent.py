@@ -1,4 +1,4 @@
-"""ANCHOR Landsat V1.0 · SHP 和年份驱动的年度反射率 Agent。"""
+"""ANCHOR Landsat V1.1 · SHP 和年份驱动的年度反射率 Agent。"""
 
 import argparse
 import csv
@@ -9,6 +9,7 @@ import json
 import sys
 
 import handoff
+import workflow
 import agent_review
 import display_patch
 import model_api
@@ -17,6 +18,7 @@ from seasonal_inputs import save_json
 
 
 def configure(parser):
+    parser.add_argument("--goal", default="", help="附加图审要求")
     parser.add_argument("--keep-work", action="store_true", help="图审通过后继续保留过程数据")
     parser.add_argument("--mode", choices=("host", "standalone"), help="默认由 Codex 或 Pi 主控")
     parser.add_argument("--review-api", action="store_true", help="发送真彩证据页给主控模型并执行图审")
@@ -43,7 +45,7 @@ def validate(parser, args):
     if args.review_api and (args.out / "status.json").exists():
         # Re-enter with the same corrected inputs on a repeat run.
         previous = read(args.out / "status.json")
-        if previous.get("complete"):
+        if previous.get("excluded"):
             args.exclude = sorted(set(previous["excluded"]) | set(args.exclude))
 
 
@@ -51,9 +53,9 @@ def read(path):
     return json.loads(path.read_text("utf8"))
 
 
-def inspect_year(out, year, entry):
+def inspect_year(out, year, entry, events, goal):
     stats = read(out / f"{year}_支撑.json")
-    prompt = (
+    prompt = workflow.context(out, year, [e for e in events if e["year"] == year], goal) + (
         f"检查 {year} 年 Landsat 真彩。首图为跨年总览，后续为原景、质控及修复阶段。"
         "检查残云、颗粒、条带、接缝和虚构地物。只排除质控后仍明显污染且可准确归因的景号。"
         "修复阶段有局部条带或接缝时设 edit 为 true，并给出原图缺陷框 box=[左列,上行,宽,高]，从0开始，宽高最多160，行列需加分块文件名中的偏移。仅输出 JSON，"
@@ -88,8 +90,9 @@ def paint(out, year, patches, box):
 
 def review(args, run):
     out = args.out.resolve()
-    events = []
-    for attempt in range(2):
+    log = out / "review" / "actions.json"
+    events = read(log) if log.exists() else []
+    for attempt in range(4):
         status = read(out / "status.json")
         path = out / "review" / f"visual_{status['visual_run']}.json"
         record = read(path)
@@ -98,12 +101,15 @@ def review(args, run):
         patches = out / "patches" / status["visual_run"]
         protected = {int(scene) for scene, _ in args.reject}
         for year, entry in record["years"].items():
+            if entry["decision"] == "pass":
+                continue
             event = dict(year=year, run=status["visual_run"])
             events.append(event)
             try:
-                result = inspect_year(out, year, entry)
+                result = inspect_year(out, year, entry, events[:-1], args.goal)
+                event.update(decision=result["decision"], note=result["note"][:800])
                 entry.update(decision=result["decision"], note=result["note"][:1000])
-                if attempt or result["decision"] == "pass":
+                if attempt == 3 or result["decision"] == "pass":
                     continue
                 sources = read(out / f"{year}_支撑.json")["sources"]
                 fine = set()
@@ -115,7 +121,10 @@ def review(args, run):
                 if requested and requested <= fine - protected and fine - requested:
                     reject.update(requested)
                     event["excluded"] = sorted(requested)
-                elif args.edit_api and result["edit"]:
+                elif args.edit_api and result["edit"] and not reject:
+                    if args.patches and not patches.exists():
+                        import shutil
+                        shutil.copytree(args.patches, patches)
                     event["painted"] = paint(out, year, patches, result.get("box"))
                     changed |= event["painted"]
             except (requests.RequestException, ValueError, KeyError, IndexError, TypeError, OSError, SystemExit) as error:
@@ -130,9 +139,15 @@ def review(args, run):
         save_json(out / "status.json", status)
         save_json(out / "review" / "actions.json", events)
         if not (reject or changed):
-            break
+            if all(v == "pass" for v in status["visual"].values()):
+                return
+            if attempt < 3 and any(v == "pending" for v in status["visual"].values()):
+                continue
+            raise RuntimeError("图审尚未通过，查看 review/actions.json 处理后复审")
         args.exclude = sorted(set(args.exclude) | reject)
-        if changed:
+        if reject:
+            args.patches = None
+        elif changed:
             args.patches = patches
         run(args)
 
@@ -171,9 +186,20 @@ def host_patch(command, argv):
             if not marker.exists() or read(marker)["run"] != run_id:
                 parser.error("请先为当前批次生成候选")
             target = out / "patches" / run_id
+            control = out.with_suffix(".anchor.json")
+            if control.exists():
+                job = read(control)
+                if job.get("run") != run_id:
+                    parser.error("请先调用 next 获取当前图审批次")
+                if job.get("patches") and not (target / f"{year}.tif").exists():
+                    import shutil
+                    prior = Path(job["patches"]) / f"{year}.tif"
+                    if prior.exists():
+                        target.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(prior, target / prior.name)
             display_patch.main([*base, "--reply", str(folder / "candidate.png"),
                                 "--patch-dir", str(target), "--require-reference"])
-            print("所有年份审完后，原生产命令追加 --patches", target)
+            print("已批准", target, "托管任务用 decide --decision revise --apply，前台模式用 --patches")
     finally:
         lock.unlink(missing_ok=True)
         if (out / "products.json").exists():
@@ -198,7 +224,9 @@ def check():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["clean"]:
+    if sys.argv[1:2] and sys.argv[1] in ("start", "next", "resume", "decide"):
+        workflow.main(sys.argv[1], sys.argv[2:])
+    elif sys.argv[1:2] == ["clean"]:
         parser = argparse.ArgumentParser()
         parser.add_argument("--out", type=Path, required=True)
         handoff.clean(parser.parse_args(sys.argv[2:]).out)

@@ -15,7 +15,7 @@ from seasonal_qc import screen
 def nearby_sources(tasks, assets, online, geometry, grid, mask, out):
     """Look outside requested years only when the entire series lacks fine observations."""
     center = next(iter(tasks.values()))
-    start, end = center["season_start"], center["season_end"]
+    start, end = center["target_start"], center["target_end"]
     folder = out / "background"
     folder.mkdir(exist_ok=True)
     for year in sorted(set(range(1984, date.today().year + 1)) - tasks.keys(),
@@ -31,6 +31,10 @@ def nearby_sources(tasks, assets, online, geometry, grid, mask, out):
             rows.append(dict(item, id=len(rows) + 1, year=year, day_offset=day.toordinal()))
         if rows:
             if online:
+                from cloud_screen import screen_cloud
+                rows = screen_cloud(rows, geometry, grid, mask, folder)
+                if not rows:
+                    continue
                 fetch_all(rows, grid)
             screen(rows, grid, mask, folder)
             if any(row["qc_counts"][0] for row in rows):

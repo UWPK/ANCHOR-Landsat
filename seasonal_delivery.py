@@ -142,8 +142,8 @@ def load_errors(path):
     if not path:
         return {}
     table = json.loads(Path(path).read_text("utf8"))
-    if table.get("version") not in ("V1.0", "8.2") or not table.get("source"):
-        raise ValueError("误差表需要 version=V1.0 和 source")
+    if table.get("version") not in ("V1.1", "V1.0", "8.2") or not table.get("source"):
+        raise ValueError("误差表需要 version=V1.1 和 source")
     for key in ("annual", "pairs"):
         for seq in table[key].values():
             a = np.asarray(seq, float)
